@@ -4,6 +4,7 @@ import { getQueryClient } from '../../../lib/query/index.js'
 import { createMemoryStorage, setSongloftStorage } from '../../../core/storage/index.js'
 import { getSharedClient } from '../../../core/network/api-client.js'
 import { parseSong } from '../../../models/song.js'
+import { followPlayerLyrics } from '../../player/data/follow-player-lyrics.js'
 import { applySongMetadata } from '../../library/data/song-metadata.js'
 import type { PlayerState } from '../../player/store/player-store.js'
 import { outputApi, outputId, volumeInt, type Outputs } from '../api.js'
@@ -441,4 +442,31 @@ test('local song sleep commands reach native counting and heartbeat preserves ge
  expect(socket.send.mock.calls.some(([message])=>message.type==='report'&&message.sleep_generation===123&&message.sleep_remaining===3)).toBe(true)
  socket.callbacks!.message({cmd:'sleep_after_songs',songs:0,sleep_generation:124})
  expect(engine.getState().sleepTimer).toBeUndefined()
+})
+
+test.each(['raop', 'dlna'])('CUE auto advance keeps %s display, queue and lyrics on one track', async Kind => {
+ outputs.players = [{ ID: 'raop:a', Name: 'Speaker', Kind, Online: true }] as Outputs['players']
+ const first = { ...song(3), title: 'Cue first', duration: 288.533333 }
+ const second = { ...song(4), title: 'Cue second', duration: 230.12 }
+ vi.mocked(outputApi.songs).mockResolvedValue([first, second])
+ vi.spyOn(getSharedClient(), 'post').mockResolvedValue({ data: { ticket: 'read-only-test' } } as never)
+ cleanup = await startOutputRuntime()
+ await focusZone('remote')
+ const lyrics = { loadForSong: vi.fn(async () => {}), syncPosition: vi.fn() }
+ const stopLyrics = followPlayerLyrics(player, lyrics, () => false)
+ try {
+  outputs.groups[1]!.status = { ...state([3, 4], 1, 'loading'), position: 0 }
+  socket.callbacks!.message({ type: 'state', group_id: 'remote', song_id: 4, status: 'loading', position_ms: 0 })
+  await refreshOutputs()
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+  // The mini bar, full player and queue consume this same display store.
+  expect(player.getState()).toMatchObject({ currentSong: second, currentIndex: 1, currentTime: 0, duration: 230120, isBuffering: true })
+  expect(player.getState().playlist[player.getState().currentIndex]?.id).toBe(4)
+  expect(lyrics.loadForSong).toHaveBeenLastCalledWith(second)
+  expect(lyrics.syncPosition).toHaveBeenLastCalledWith(0, false)
+  outputs.groups[1]!.status = { ...state([3, 4], 1, 'playing'), position: 1.25 }
+  socket.callbacks!.message({ type: 'state', group_id: 'remote', song_id: 4, status: 'playing', position_ms: 1250 })
+  expect(player.getState()).toMatchObject({ currentSong: second, currentIndex: 1, currentTime: 1250, isPlaying: true })
+  expect(lyrics.syncPosition).toHaveBeenLastCalledWith(1250, false)
+ } finally { stopLyrics() }
 })
